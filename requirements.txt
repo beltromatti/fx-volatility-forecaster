@@ -1,0 +1,21 @@
+# Core numerics / DL
+torch>=2.2
+safetensors>=0.4
+packaging>=23
+numpy>=1.26
+pandas>=2.1
+pyyaml>=6.0
+
+# HTTP / async pipeline
+aiohttp>=3.9
+tenacity>=8.2
+
+# Macro market data (no login)
+yfinance>=0.2
+
+# Forex M1 historical (HistData.com, no login)
+histdatacom>=0.78
+pytz>=2024.1
+
+# TUI / live console
+rich>=13.7

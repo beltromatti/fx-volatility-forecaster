@@ -1,0 +1,308 @@
+# =============================================================================
+# FX Volatility Forecaster - master configuration  (v8: HAR + cross-asset vol macros)
+# Single source of truth. Missing keys fail loudly at startup.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# EXPERIMENT  -  per-run namespace for model + reports artifacts
+# -----------------------------------------------------------------------------
+# All paths under model/ and reports/ are nested under experiment.name so
+# multiple runs coexist (model/v6_eurusd_vol/, reports/v7_eurusd_vol_xl/, ...).
+# Bump this for every new experiment.
+experiment:
+  name: v8_eurusd_vol_har_extra
+
+# -----------------------------------------------------------------------------
+# DATA
+# -----------------------------------------------------------------------------
+data:
+  # ---- forex (primary, multi-scale OHLCV per symbol) ---------------------
+  # Provider abstraction lives in src/providers/.
+  # - "histdata"  : free no-login, YEARLY M1 bundles via histdatacom.
+  #                 ~1.5s per (pair, year), 100 files total for 10y/10pairs.
+  #                 Persistent on-disk cache → subsequent runs hit cache.
+  #                 Volume column is always 0 (HistData doesn't serve it),
+  #                 weekends already excluded by the source.
+  # - "dukascopy" : free no-login, daily bi5 files. Has volume but heavily
+  #                 throttled (~36k requests, 1-2h for 10y/10pairs).
+  forex_provider: histdata
+  symbols:
+    - EURUSD
+    - USDJPY
+    - GBPUSD
+    - AUDUSD
+    - USDCAD
+    - USDCHF
+    - NZDUSD
+    - EURJPY
+    - GBPJPY
+    - EURGBP
+
+  # v7: extended history. 2007-05-01 chosen as start because HYG (the
+  # binding macro) inception is 2007-04-11 — one month buffer for safe
+  # forward-fill. Span: 19 years (vs 10y on v5/v6). All other forex
+  # pairs and macros have data well before this date.
+  start_date: "2007-05-01"
+  end_date:   "2026-05-01"
+
+  timeframes: ["5m", "15m", "30m", "1h"]
+  csv_columns_per_candle: ["o", "h", "l", "c", "v"]
+
+  dukascopy:
+    parallel_workers: 6
+    request_timeout_s: 30
+    retry_attempts: 8
+    retry_backoff_s: 2.0
+    rate_limit_per_minute: 400
+
+  histdata:
+    # Each (pair, year) is one subprocess to histdatacom. 8 concurrent
+    # is the comfortable limit for typical home connections (~250 MB
+    # decompressed across all years per pair). Bump up to 16 if your
+    # CPU allows.
+    parallel_workers: 8
+    request_timeout_s: 300
+    retry_attempts: 3
+
+  # ---- macro context (forward-filled to hourly grid) --------------------
+  # 10 daily series via yfinance (free, no login). Each contributes ONE
+  # scalar per wide row (the most-recent daily close at or before that hour).
+  macro_provider: yfinance
+  macro:
+    enabled: true
+    series:
+      - {ticker: "DX-Y.NYB", name: dxy}      # ICE U.S. Dollar Index
+      - {ticker: "GC=F",     name: gold}     # Gold continuous futures
+      - {ticker: "CL=F",     name: oil}      # Crude oil continuous futures
+      - {ticker: "^VIX",     name: vix}      # CBOE Volatility Index
+      - {ticker: "ES=F",     name: spx}      # S&P 500 E-mini futures
+      - {ticker: "^TNX",     name: us10y}    # US 10Y Treasury yield (×10)
+      # ---- v5 additions (research-driven, edge-relevant) ----
+      - {ticker: "TLT",      name: tlt}      # 20Y Treasury ETF (long duration / safe haven)
+      - {ticker: "HYG",      name: hyg}      # High-yield credit ETF (risk-on/off proxy)
+      - {ticker: "TIP",      name: tip}      # TIPS ETF (inflation expectations)
+      - {ticker: "^N225",    name: nikkei}   # Nikkei 225 (Asian session / JPY-relevant)
+      # ---- v7 additions: cross-asset vol indicators (vol prediction targeted) ----
+      - {ticker: "^MOVE",    name: move}     # ICE BofA MOVE Index (US Treasury options vol)
+                                              # Strongest single cross-asset predictor of FX vol
+                                              # in the literature. Bond vol leads/co-moves with
+                                              # FX vol via rate-differential channel.
+      - {ticker: "^VVIX",    name: vvix}     # CBOE VIX-of-VIX (vol-of-vol on equity index)
+                                              # Direct measure of vol-regime persistence.
+                                              # Spikes precede vol-clustering episodes.
+      # ---- v8 additions: more cross-asset vol proxies (research-driven) ----
+      - {ticker: "^OVX",     name: ovx}      # CBOE Crude Oil Volatility (USD-correlated commodity vol)
+      - {ticker: "^GVZ",     name: gvz}      # CBOE Gold Volatility (safe-haven vol regime)
+
+  # ---- Event calendar (continuous distance-to-next features) ------------
+  # For every wide row at hour H we add:
+  #   hours_to_next_<event>     (positive, clipped at max_hours)
+  #   hours_since_last_<event>  (positive, clipped at max_hours)
+  # Total extra continuous columns per row: 2 * len(events).
+  # FOMC dates are hardcoded in src/event_calendar.py (8/year, ~10y compiled
+  # from the Fed's public schedule). NFP dates are derived (first Friday of
+  # each month) — no scraping required.
+  event_calendar:
+    enabled: true
+    max_hours: 720                       # clip distances at 30 days
+    events:
+      - fomc                             # US Fed FOMC meeting
+      - nfp                              # US Non-Farm Payroll release
+
+  # ---- v8 addition: HAR-style realized volatility features ----
+  # Research-driven (Plíhal-Lyócsa 2021 et al): adding pre-computed
+  # realized vol at multiple lookback windows lets the transformer learn
+  # the RESIDUAL above HAR-RV instead of having to rederive it from
+  # scratch. Each row's HAR feature is computed from the last <window>
+  # hours of the target_symbol's 1h close-to-close log returns,
+  # annualised (× sqrt(8760)), then log-transformed. Per-row (not
+  # per-anchor): each block in a sample's 168-block window gets its own
+  # HAR computed at THAT block's time.
+  har_features:
+    enabled: true
+    target_symbol: EURUSD                # symbol whose 1h closes feed the rolling RV
+    windows_hours: [24, 120, 528]        # 1d, 5d, 22d (HAR canonical: short/mid/long)
+    feature_names: [rv_1d, rv_5d, rv_22d]
+
+  # ---- Split (counted backward from the most recent edge) ---------------
+  splits:
+    test_months: 6
+    validation_months: 6
+
+  # ---- Single-target mode (set to null/remove for multi-asset training) -
+  target_only_symbol: EURUSD             # v5: predict EURUSD only
+
+  paths:
+    root: data
+    train_csv: data/train/train.csv
+    validation_csv: data/validation/validation.csv
+    test_csv: data/test/test.csv
+
+# -----------------------------------------------------------------------------
+# MODEL
+# v7 sizing target: ~1M params (~half of v6's 2M, ~20× smaller than v4 21M).
+# Rationale: with 19y data (~110k anchors vs 53k on v6), we move closer to
+# Chinchilla-optimal data:params ratio. Still under-parameterised for the
+# data, which biases toward generalisation over memorisation — the right
+# direction given vol-prediction's diminishing returns of capacity past v6.
+# Proportions held constant at factor 2/3 across d_model, ffn, hidden dims.
+# block_input_size = 950 forex + 12 macro + (2*2 events) = 966
+# -----------------------------------------------------------------------------
+model:
+  context_days: 7
+  hours_per_day: 24
+  prediction_horizon_hours: 24
+  features_per_candle: 5
+
+  candles_per_hour:
+    "5m": 12
+    "15m": 4
+    "30m": 2
+    "1h": 1
+
+  input_module:
+    hidden_dims: [384, 288, 192]          # was [576, 432, 288] — factor 2/3
+    output_dim: 96                        # = transformer.d_model (was 144)
+    dropout: 0.15
+    activation: gelu
+
+  transformer:
+    d_model: 96                           # was 144 — 6 heads × 16 head_dim
+    n_heads: 6
+    n_layers: 4
+    ffn_dim: 384                          # was 576 — 4 × d_model held
+    dropout: 0.15
+    activation: gelu
+    norm_first: true
+    use_learned_positional: true
+    max_positions: 169                    # 168 block tokens + 1 query (if asset_id)
+
+  calendar_features:
+    enabled: true
+    hour_of_day_categories: 24
+    day_of_week_categories: 7
+
+  asset_id:
+    enabled: false                        # single-target mode
+
+  output_head:
+    hidden_dims: [192, 96]                # was [288, 144] — factor 2/3
+    dropout: 0.1
+    # target_type controls what the model regresses against and which
+    # downstream analysis runs.
+    #   "log_return"     -> signed log(future_close / anchor_close)
+    #                       per horizon. Direction prediction. The
+    #                       hypothesis chased in v1..v5; rejected at v5.
+    #   "log_abs_return" -> log(|log_return| + 1e-9) per horizon. Vol
+    #                       prediction in log-vol units. v6+.
+    target_type: "log_abs_return"
+
+# -----------------------------------------------------------------------------
+# TRAINING
+# -----------------------------------------------------------------------------
+training:
+  device: auto
+  seed: 42
+  # v8: restore v7's exact training config (epochs=4, lr=3e-4, etc).
+  # v7bis (8 ep, peak 3e-4) and v7ter (8 ep, peak 1.5e-4) showed val
+  # loss explodes mid-training under longer schedules — extra training
+  # didn't help, the v7 schedule sat at a stable sweet spot. Keep that
+  # exact recipe and isolate the effect of the NEW INPUTS (OVX, GVZ,
+  # HAR features) instead.
+  epochs: 4
+  batch_size: 32
+  num_workers: 4
+  pin_memory: true
+  prefetch_factor: 4
+  persistent_workers: true
+  shuffle: true
+
+  optimizer: adamw
+  learning_rate: 3.0e-4                   # restored to v7
+  weight_decay: 0.015                     # restored to v7
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  grad_clip_norm: 1.0
+  amp: true
+
+  scheduler: cosine
+  # v8: restored to v7 (~99k anchors / 32 batch / 4 epochs ≈ 12.4k steps).
+  warmup_steps: 1000                      # restored to v7
+  min_lr_ratio: 0.1                       # restored to v7
+
+  loss:
+    type: weighted_mse
+    horizon_weighting: linear
+    weight_max: 1.0
+    weight_min: 0.2
+    exponential_decay: 0.92
+
+  log_every_steps: 5
+  # v8: restored to v7 (~12.4k steps total → 5 validations per run).
+  validation_every_steps: 2500
+  checkpoint_every_steps: 2500
+  keep_last_n_checkpoints: 8
+
+  # Paths use {name} = experiment.name for per-run isolation.
+  paths:
+    checkpoints_dir: model/{name}/checkpoints
+    final_model_path: model/{name}/final.safetensors
+    best_marker_path: model/{name}/checkpoints/best.json
+    train_report_path: reports/{name}/train_report.md
+    train_metrics_json: reports/{name}/train_metrics.json
+    train_log_path: reports/{name}/train_log.txt
+
+# -----------------------------------------------------------------------------
+# TEST
+# Now includes baked-in "tradeability" analysis (predict-zero baseline,
+# per-horizon stratified by predicted magnitude, simulated backtest
+# with realistic costs). All findings end up in TUI + report.
+# -----------------------------------------------------------------------------
+test:
+  batch_size: 64
+  num_workers: 0
+  pin_memory: true
+
+  # --- Tradeability analysis (additive on top of the standard eval) -----
+  # Two modes, dispatched at runtime by model.output_head.target_type:
+  #   "log_return"      -> directional report (predict-zero baseline,
+  #                        magnitude-stratified dir.acc, backtest cells).
+  #   "log_abs_return"  -> vol report (per-horizon Spearman IC, calibration
+  #                        deciles, vol-lift on top-decile predictions).
+  analysis:
+    enabled: true
+    horizons_to_analyze: [1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24]
+    magnitude_quantiles: [0, 50, 70, 90, 95, 98]      # filter by |pred| >= q (log_return mode)
+    cost_pip: 1.5                                      # round-trip cost in pips (log_return mode)
+    horizon_overlap_correction: true                   # divide by horizon_hours (log_return mode)
+    significance_z: 2.0                                # 95% CI = ±2σ on dir.acc (log_return mode)
+    vol:
+      # Number of deciles for the predicted-vol calibration table.
+      calibration_deciles: 10
+      # IC threshold below which a horizon is reported as "no signal".
+      ic_significant_threshold: 0.05
+
+  paths:
+    test_report_path: reports/{name}/test_report.md
+    test_metrics_json: reports/{name}/test_metrics.json
+    test_log_path: reports/{name}/test_log.txt
+
+# -----------------------------------------------------------------------------
+# PREDICT
+# -----------------------------------------------------------------------------
+predict:
+  model_path: model/{name}/final.safetensors
+  fetch_safety_margin_candles: 50
+  default_target_symbol: EURUSD
+  paths:
+    predict_log_path: reports/{name}/predict_log.txt
+
+# -----------------------------------------------------------------------------
+# LOGGING / TUI
+# -----------------------------------------------------------------------------
+logging:
+  refresh_per_second: 8
+  history_buffer: 256
+  console_width: auto
+  log_dir: logs
+  rotate_train_log_mb: 50

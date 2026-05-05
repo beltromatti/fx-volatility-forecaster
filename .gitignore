@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.env
+.python-version
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Data artefacts (downloaded csvs are reproducible from `python run.py data`)
+data/train/*.csv
+data/validation/*.csv
+data/test/*.csv
+data/_histdata_cache/
+
+# Model artefacts (per-experiment subdirs)
+model/*/final.safetensors
+model/*/checkpoints/*.safetensors
+model/*/checkpoints/best.json
+# legacy (pre-v5 layout) — kept for safety
+model/*.safetensors
+model/checkpoints/*.safetensors
+model/checkpoints/best.json
+model/best_*.json
+.claude/
+
+# Reports / logs (regenerated each run; per-experiment subdirs under reports/)
+reports/
+logs/
+
+# Scratch / one-off test outputs
+tmp/
